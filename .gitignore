@@ -1,0 +1,11 @@
+# Ignore Python Cache
+__pycache__/
+*.pyc
+
+# Ignore large datasets and generated feature files
+EMG-data.csv
+features_dataset.csv
+EMG-data-gesture-samples-7.5SEC.csv
+
+# Ignore large model files
+gesture_model.pkl
