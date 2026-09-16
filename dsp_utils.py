@@ -1,14 +1,23 @@
+from itertools import combinations
 import numpy as np
+import pandas as pd
 from scipy.signal import butter, filtfilt
 from skimage.util.shape import view_as_windows
+from sklearn.model_selection import StratifiedGroupKFold
 
 # --- Parameters ---
 SAMPLE_RATE_HZ = 200
 LOW_CUT_HZ = 20
 HIGH_CUT_HZ = 95
 FILTER_ORDER = 4
-WINDOW_SAMPLES = int(SAMPLE_RATE_HZ * 0.2) # 40 samples
-STEP_SAMPLES = int(SAMPLE_RATE_HZ * 0.1) # 20 samples
+WINDOW_SAMPLES = int(SAMPLE_RATE_HZ * 0.2)  # 40 samples
+STEP_SAMPLES = int(SAMPLE_RATE_HZ * 0.1)    # 20 samples
+
+EMG_CHANNELS = [f'channel{i}' for i in range(1, 9)]
+FEATURE_NAMES = ['mav', 'rms', 'wl', 'ssi', 'zc', 'wamp']
+SUBJECT_COLUMN_CANDIDATES = ('subject', 'subject_id', 'participant', 'participant_id', 'label')
+RECORDING_COLUMN_CANDIDATES = ('recording', 'recording_id', 'session', 'session_id')
+
 
 # --- Functions ---
 
@@ -20,90 +29,409 @@ def apply_bandpass_filter(signal):
     low = LOW_CUT_HZ / nyquist
     high = HIGH_CUT_HZ / nyquist
     b, a = butter(FILTER_ORDER, [low, high], btype='band')
-    filtered_signal = filtfilt(b, a, signal.astype(float))
+    filtered_signal = filtfilt(b, a, np.asarray(signal, dtype=float))
     return filtered_signal
+
 
 def extract_features_for_window(window_data):
     """
     Calculates all 6 features for a single window (1D array).
     """
     features = [
-        np.mean(np.abs(window_data)), # MAV
-        np.sqrt(np.mean(window_data**2)), # RMS
-        np.sum(np.abs(np.diff(window_data))), # WL
-        np.sum(window_data**2), # SSI
-        np.sum(((window_data[:-1] * window_data[1:]) < 0)), # ZC
-        np.sum(np.abs(np.diff(window_data)) > 0.01) # WAMP
+        np.mean(np.abs(window_data)),                      # MAV
+        np.sqrt(np.mean(window_data ** 2)),                # RMS
+        np.sum(np.abs(np.diff(window_data))),              # WL
+        np.sum(window_data ** 2),                          # SSI
+        np.sum(((window_data[:-1] * window_data[1:]) < 0)),  # ZC
+        np.sum(np.abs(np.diff(window_data)) > 0.01),       # WAMP
     ]
     return features
 
-def process_raw_data_file(filepath):
+
+def _normalize_group_series(series):
+    """Normalizes integer-valued float IDs (e.g. 1.0 -> 1) while keeping strings intact."""
+    numeric = pd.to_numeric(series, errors='coerce')
+    if numeric.notna().all() and np.all(np.isfinite(numeric)) and np.all(numeric == np.floor(numeric)):
+        return numeric.astype(int)
+    return series
+
+
+def load_raw_data(filepath):
     """
-    Loads a raw data CSV, filters, windows, and extracts
-    features, returning a processed DataFrame.
+    Loads and cleans a raw EMG CSV file without filtering or windowing.
     """
-    import pandas as pd # Import locally
-    
-    print(f"--- [DSP STEP] Processing {filepath} ---")
-    
+    print(f"--- [DSP STEP] Loading {filepath} ---")
+
     try:
         df_raw = pd.read_csv(filepath, low_memory=False)
     except Exception as e:
         print(f"Error loading {filepath}: {e}")
         return None
 
-    emg_channels = [f'channel{i}' for i in range(1, 9)]
     label_column = 'class'
-    
-    if not all(col in df_raw.columns for col in emg_channels) or label_column not in df_raw.columns:
+    if not all(col in df_raw.columns for col in EMG_CHANNELS) or label_column not in df_raw.columns:
         print("Error: File does not contain expected columns.")
         return None
-    
-    df_raw = df_raw.apply(pd.to_numeric, errors='coerce').dropna()
-    df_raw = df_raw.astype(float)
+
+    numeric_cols = list(EMG_CHANNELS) + [label_column]
+    if 'time' in df_raw.columns:
+        numeric_cols.append('time')
+
+    for col in numeric_cols:
+        df_raw[col] = pd.to_numeric(df_raw[col], errors='coerce')
+
+    group_col, _ = detect_group_column(df_raw, require_multiple=False)
+    required_cols = numeric_cols + ([group_col] if group_col and group_col not in numeric_cols else [])
+    df_raw = df_raw.dropna(subset=required_cols).copy()
+
+    for col in EMG_CHANNELS:
+        df_raw[col] = df_raw[col].astype(float)
     df_raw[label_column] = df_raw[label_column].astype(int)
-    df_raw = df_raw[df_raw[label_column] != 0].copy()
-    print(f"Removed 'rest' class (0). {len(df_raw)} samples remaining.")
+    if 'time' in df_raw.columns:
+        df_raw['time'] = df_raw['time'].astype(float)
+    if group_col:
+        df_raw[group_col] = _normalize_group_series(df_raw[group_col])
 
-    print("Applying bandpass filter...")
-    df_filtered = pd.DataFrame()
-    for col in emg_channels:
-        df_filtered[col] = apply_bandpass_filter(df_raw[col])
-    
-    print("Segmenting and Extracting Features...")
-    windowed_emg = view_as_windows(
-        df_filtered[emg_channels].values,
-        (WINDOW_SAMPLES, len(emg_channels)),
-        step=(STEP_SAMPLES, len(emg_channels))
-    ).squeeze()
-    
-    windowed_labels_raw = view_as_windows(
-        df_raw[label_column].values,
-        WINDOW_SAMPLES,
-        step=STEP_SAMPLES
+    df_raw = df_raw.reset_index(drop=True)
+    return df_raw
+
+
+def detect_group_column(df_raw, group_col=None, require_multiple=True):
+    """
+    Detects a subject or recording identifier column in df_raw.
+    Returns (column_name, kind) where kind is 'subject' or 'recording', or (None, None).
+    """
+    if group_col is not None:
+        if group_col not in df_raw.columns:
+            raise ValueError(f"Specified group column '{group_col}' not found in data.")
+        kind = 'recording' if group_col in RECORDING_COLUMN_CANDIDATES else 'subject'
+        return group_col, kind
+
+    for candidates, kind in (
+        (SUBJECT_COLUMN_CANDIDATES, 'subject'),
+        (RECORDING_COLUMN_CANDIDATES, 'recording'),
+    ):
+        for col in candidates:
+            if col not in df_raw.columns:
+                continue
+            valid = df_raw[col].dropna()
+            if valid.empty:
+                continue
+            if col == 'label' and 'class' in df_raw.columns:
+                try:
+                    if df_raw[col].astype(float).equals(df_raw['class'].astype(float)):
+                        continue
+                except (TypeError, ValueError):
+                    pass
+            if not require_multiple or valid.nunique() >= 2:
+                return col, kind
+
+    return None, None
+
+
+def assign_recording_ids(df_raw, group_col=None):
+    """
+    Assigns an integer recording ID to each row so filtering and windowing
+    never cross subject, recording, time-reset, or slice boundaries.
+    """
+    if df_raw.empty:
+        return pd.Series(dtype=int, index=df_raw.index)
+
+    breaks = np.zeros(len(df_raw), dtype=bool)
+
+    col, _ = detect_group_column(df_raw, group_col=group_col, require_multiple=False)
+    if col is not None:
+        vals = df_raw[col].to_numpy()
+        breaks[1:] |= (vals[1:] != vals[:-1])
+
+    if 'time' in df_raw.columns:
+        time_vals = df_raw['time'].to_numpy(dtype=float)
+        breaks[1:] |= (time_vals[1:] < time_vals[:-1])
+
+    if pd.api.types.is_integer_dtype(df_raw.index):
+        idx_vals = df_raw.index.to_numpy()
+        breaks[1:] |= (np.diff(idx_vals) != 1)
+
+    return pd.Series(np.cumsum(breaks), index=df_raw.index, dtype=int)
+
+
+def _group_has_valid_window(df_group):
+    """Returns True if df_group has at least one contiguous non-rest segment >= WINDOW_SAMPLES."""
+    rec_ids = assign_recording_ids(df_group)
+    for _, df_rec in df_group.groupby(rec_ids, sort=False):
+        if len(df_rec) < WINDOW_SAMPLES:
+            continue
+        pos = np.arange(len(df_rec))
+        nonzero_pos = pos[df_rec['class'].to_numpy() != 0]
+        if len(nonzero_pos) < WINDOW_SAMPLES:
+            continue
+        breaks = np.where(np.diff(nonzero_pos) != 1)[0] + 1
+        for seg in np.split(nonzero_pos, breaks):
+            if len(seg) >= WINDOW_SAMPLES:
+                return True
+    return False
+
+
+def _stratified_group_split(df_nonzero, group_series, test_size, random_state):
+    """
+    Splits group IDs into disjoint train and test sets using StratifiedGroupKFold
+    while keeping all classes represented across both splits when possible.
+    """
+    unique_groups = pd.unique(group_series)
+    n_groups = len(unique_groups)
+    if n_groups < 2:
+        raise ValueError("Need at least 2 groups for a group-wise split.")
+
+    n_splits = min(n_groups, 10)
+    n_test_folds = max(1, min(n_splits - 1, int(round(test_size * n_splits))))
+
+    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+    y_vals = df_nonzero['class'].to_numpy()
+    groups_vals = group_series.to_numpy()
+    folds = [np.unique(groups_vals[test_idx]) for _, test_idx in sgkf.split(df_nonzero, y_vals, groups_vals)]
+
+    total_samples = len(df_nonzero)
+    best_score = None
+    best_test_groups = None
+
+    for fold_combo in combinations(range(n_splits), n_test_folds):
+        test_groups = np.concatenate([folds[i] for i in fold_combo])
+        test_mask = np.isin(groups_vals, test_groups)
+        train_classes = set(y_vals[~test_mask])
+        test_classes = set(y_vals[test_mask])
+        shared_classes = len(train_classes & test_classes)
+        # Prefer splits where train covers all classes, then test covers all classes,
+        # then closest to target test_size.
+        size_diff = abs((test_mask.sum() / total_samples) - test_size)
+        score = (-len(train_classes), -shared_classes, size_diff)
+        if best_score is None or score < best_score:
+            best_score = score
+            best_test_groups = set(test_groups.tolist())
+
+    train_groups = [g for g in unique_groups.tolist() if g not in best_test_groups]
+    test_groups = [g for g in unique_groups.tolist() if g in best_test_groups]
+    return train_groups, test_groups
+
+
+def _split_single_recording_segments(df_raw, test_size, random_state):
+    """
+    Fallback when neither multiple subjects nor multiple recordings exist:
+    splits contiguous non-rest segments before windowing so no sample is shared
+    between train and test.
+    """
+    df_nonzero = df_raw[df_raw['class'] != 0]
+    if df_nonzero.empty:
+        raise ValueError("No non-rest gesture samples found to split.")
+
+    pos = np.arange(len(df_raw))
+    nonzero_mask = df_raw['class'].to_numpy() != 0
+    nonzero_indices = df_raw.index.to_numpy()[nonzero_mask]
+    nonzero_pos = pos[nonzero_mask]
+    nonzero_classes = df_nonzero['class'].to_numpy()
+
+    seg_breaks = (np.diff(nonzero_pos) != 1) | (nonzero_classes[1:] != nonzero_classes[:-1])
+    seg_ids = np.concatenate(([0], np.cumsum(seg_breaks)))
+
+    # If each class appears in >= 2 contiguous segments, split whole segments.
+    class_seg_counts = (
+        pd.DataFrame({'class': nonzero_classes, 'seg': seg_ids})
+        .groupby('class')['seg']
+        .nunique()
     )
-    windowed_labels = np.array([np.bincount(win).argmax() for win in windowed_labels_raw])
+    if (class_seg_counts >= 2).all() and len(np.unique(seg_ids)) >= 2:
+        train_segs, test_segs = _stratified_group_split(
+            df_nonzero, pd.Series(seg_ids, index=df_nonzero.index), test_size, random_state
+        )
+        train_idx = nonzero_indices[np.isin(seg_ids, train_segs)]
+        test_idx = nonzero_indices[np.isin(seg_ids, test_segs)]
+        return (
+            df_raw.loc[train_idx].copy(),
+            df_raw.loc[test_idx].copy(),
+            {
+                'mode': 'segment',
+                'group_col': None,
+                'train_groups': train_segs,
+                'test_groups': test_segs,
+            },
+        )
 
-    processed_features_list = []
-    for i in range(windowed_emg.shape[0]):
-        window = windowed_emg[i]
-        window_label = windowed_labels[i]
-        features_for_this_window = []
-        for channel_index in range(window.shape[1]):
-            features_for_this_window.extend(
-                extract_features_for_window(window[:, channel_index])
+    # Otherwise split each contiguous segment chronologically before windowing.
+    train_parts = []
+    test_parts = []
+    for seg_id in np.unique(seg_ids):
+        seg_df = df_raw.loc[nonzero_indices[seg_ids == seg_id]]
+        if len(seg_df) < 2 * WINDOW_SAMPLES:
+            train_parts.append(seg_df)
+            continue
+        split_at = int(round(len(seg_df) * (1.0 - test_size)))
+        split_at = max(WINDOW_SAMPLES, min(len(seg_df) - WINDOW_SAMPLES, split_at))
+        train_parts.append(seg_df.iloc[:split_at])
+        test_parts.append(seg_df.iloc[split_at:])
+
+    df_train_raw = pd.concat(train_parts) if train_parts else df_raw.iloc[0:0].copy()
+    df_test_raw = pd.concat(test_parts) if test_parts else df_raw.iloc[0:0].copy()
+    return (
+        df_train_raw,
+        df_test_raw,
+        {
+            'mode': 'segment',
+            'group_col': None,
+            'train_groups': ['prefix'],
+            'test_groups': ['suffix'],
+        },
+    )
+
+
+def split_raw_data(df_raw, test_size=0.3, random_state=42, group_col=None):
+    """
+    Splits raw EMG samples into train and test DataFrames BEFORE filtering and
+    overlapping window generation to prevent window-overlap data leakage.
+
+    Priority:
+    1. Subject-wise split if a subject identifier column (>= 2 subjects) exists.
+    2. Recording-wise split if a recording column or time-reset recordings (>= 2) exist.
+    3. Contiguous segment-wise split before windowing as a fallback.
+    """
+    if not 0.0 < test_size < 1.0:
+        raise ValueError("test_size must be between 0 and 1.")
+
+    col, kind = detect_group_column(df_raw, group_col=group_col, require_multiple=True)
+    if col is not None:
+        valid_groups = [g for g, grp in df_raw.groupby(col, sort=False) if _group_has_valid_window(grp)]
+        df_valid = df_raw[df_raw[col].isin(valid_groups)]
+        df_nonzero = df_valid[df_valid['class'] != 0]
+        if df_nonzero[col].nunique() >= 2:
+            train_groups, test_groups = _stratified_group_split(
+                df_nonzero, df_nonzero[col], test_size, random_state
             )
-        features_for_this_window.append(window_label)
-        processed_features_list.append(features_for_this_window)
+            df_train_raw = df_raw[df_raw[col].isin(train_groups)].copy()
+            df_test_raw = df_raw[df_raw[col].isin(test_groups)].copy()
+            return (
+                df_train_raw,
+                df_test_raw,
+                {
+                    'mode': kind,
+                    'group_col': col,
+                    'train_groups': train_groups,
+                    'test_groups': test_groups,
+                },
+            )
 
-    print("Creating final feature DataFrame...")
-    feature_names = ['mav', 'rms', 'wl', 'ssi', 'zc', 'wamp']
-    column_names = []
-    for i in range(1, 9):
-        for feat in feature_names:
-            column_names.append(f'ch{i}_{feat}')
+    recording_ids = assign_recording_ids(df_raw, group_col=group_col)
+    df_with_rec = df_raw.copy()
+    df_with_rec['_recording_id'] = recording_ids
+    valid_recs = [r for r, grp in df_with_rec.groupby('_recording_id', sort=False) if _group_has_valid_window(grp)]
+    df_valid_rec = df_with_rec[df_with_rec['_recording_id'].isin(valid_recs)]
+    df_nonzero_rec = df_valid_rec[df_valid_rec['class'] != 0]
+    if df_nonzero_rec['_recording_id'].nunique() >= 2:
+        train_recs, test_recs = _stratified_group_split(
+            df_nonzero_rec, df_nonzero_rec['_recording_id'], test_size, random_state
+        )
+        df_train_raw = df_raw[recording_ids.isin(train_recs)].copy()
+        df_test_raw = df_raw[recording_ids.isin(test_recs)].copy()
+        return (
+            df_train_raw,
+            df_test_raw,
+            {
+                'mode': 'recording',
+                'group_col': None,
+                'train_groups': train_recs,
+                'test_groups': test_recs,
+            },
+        )
+
+    print(
+        "Warning: Fewer than 2 subjects or recordings found; "
+        "splitting contiguous segments before windowing."
+    )
+    return _split_single_recording_segments(df_raw, test_size, random_state)
+
+
+def process_raw_dataframe(df_raw, group_col=None):
+    """
+    Filters, segments into contiguous non-rest blocks per recording,
+    windows, and extracts features from a raw EMG DataFrame.
+    """
+    column_names = [f'ch{i}_{feat}' for i in range(1, 9) for feat in FEATURE_NAMES]
     column_names.append('gesture')
-            
+
+    if df_raw is None or df_raw.empty:
+        return pd.DataFrame(columns=column_names)
+
+    label_column = 'class'
+    recording_ids = assign_recording_ids(df_raw, group_col=group_col)
+    processed_features_list = []
+
+    for _, df_rec in df_raw.groupby(recording_ids, sort=False):
+        if len(df_rec) < WINDOW_SAMPLES:
+            continue
+
+        filtered_channels = {
+            col: apply_bandpass_filter(df_rec[col].to_numpy())
+            for col in EMG_CHANNELS
+        }
+        df_rec_filtered = pd.DataFrame(filtered_channels, index=df_rec.index)
+        df_rec_filtered[label_column] = df_rec[label_column].to_numpy()
+        df_rec_filtered['_rec_pos'] = np.arange(len(df_rec_filtered))
+
+        df_nonzero = df_rec_filtered[df_rec_filtered[label_column] != 0]
+        if len(df_nonzero) < WINDOW_SAMPLES:
+            continue
+
+        # Split wherever rest (0) rows were removed so windows never span gaps.
+        rec_pos = df_nonzero['_rec_pos'].to_numpy()
+        segment_breaks = np.where(np.diff(rec_pos) != 1)[0] + 1
+        segments = np.split(np.arange(len(df_nonzero)), segment_breaks)
+
+        emg_values = df_nonzero[EMG_CHANNELS].to_numpy()
+        label_values = df_nonzero[label_column].to_numpy()
+
+        for seg_idx in segments:
+            if len(seg_idx) < WINDOW_SAMPLES:
+                continue
+
+            seg_emg = emg_values[seg_idx]
+            seg_labels = label_values[seg_idx]
+
+            windowed_emg = view_as_windows(
+                seg_emg,
+                (WINDOW_SAMPLES, len(EMG_CHANNELS)),
+                step=(STEP_SAMPLES, len(EMG_CHANNELS)),
+            )[:, 0, :, :]
+
+            windowed_labels_raw = view_as_windows(
+                seg_labels,
+                WINDOW_SAMPLES,
+                step=STEP_SAMPLES,
+            )
+            windowed_labels = np.array(
+                [np.bincount(win).argmax() for win in windowed_labels_raw]
+            )
+
+            for i in range(windowed_emg.shape[0]):
+                window = windowed_emg[i]
+                features_for_this_window = []
+                for channel_index in range(window.shape[1]):
+                    features_for_this_window.extend(
+                        extract_features_for_window(window[:, channel_index])
+                    )
+                features_for_this_window.append(int(windowed_labels[i]))
+                processed_features_list.append(features_for_this_window)
+
     df_features = pd.DataFrame(processed_features_list, columns=column_names)
+    return df_features
+
+
+def process_raw_data_file(filepath):
+    """
+    Loads a raw data CSV, filters, windows, and extracts
+    features, returning a processed DataFrame.
+    """
+    df_raw = load_raw_data(filepath)
+    if df_raw is None:
+        return None
+
+    print("Applying bandpass filter, segmenting, and extracting features...")
+    df_features = process_raw_dataframe(df_raw)
     print("--- [DSP STEP] Processing complete. ---")
     return df_features
