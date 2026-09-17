@@ -27,33 +27,19 @@ try:
     df_raw = df_raw.astype(float)
     df_raw['class'] = df_raw['class'].astype(int)
     
-    emg_channels = [f'channel{i}' for i in range(1, 9)]
+    emg_channels = dsp_utils.EMG_CHANNELS
     df_raw_gestures = df_raw[emg_channels + ['class']]
-    
-    df_raw_gestures = df_raw_gestures[df_raw_gestures['class'] != 0].copy()
-    
-    print(f"Raw data loaded. Using {len(df_raw_gestures)} non-rest samples for simulation.")
+
+    df_raw_gestures = df_raw_gestures[df_raw_gestures['class'] != dsp_utils.UNMARKED_CLASS_ID].copy()
+
+    print(f"Raw data loaded. Using {len(df_raw_gestures)} labeled gesture samples for simulation.")
     
 except FileNotFoundError:
     print(f"Error: Raw data file '{RAW_DATA_FILEPATH}' not found.")
     exit()
 
-feature_names_list = []
-feature_types = ['mav', 'rms', 'wl', 'ssi', 'zc', 'wamp']
-for i in range(1, 9):
-    for feat in feature_types:
-        feature_names_list.append(f'ch{i}_{feat}')
-
-# --- *** UPDATED GESTURE MAP *** ---
-gesture_map = {
-    1: "Hand at Rest",
-    2: "Hand Clenched (Fist)",
-    3: "Wrist Flexion",
-    4: "Wrist Extension",
-    5: "Radial Deviations",
-    6: "Ulnar Deviations",
-    7: "Extended Palm"
-}
+feature_names_list = dsp_utils.FEATURE_COLUMN_NAMES
+gesture_map = dsp_utils.GESTURE_MAP
 
 print("\n--- Starting 'Real-Time' Simulation from Raw File ---")
 print("Grabbing a random 0.2s raw chunk, processing, and predicting...")

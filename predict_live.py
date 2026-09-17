@@ -18,16 +18,8 @@ MODEL_FILENAME = 'gesture_model.pkl'
 SENSOR_PORT = 'COM3'  # <<< IMPORTANT: You must change this to your sensor's port
 BAUD_RATE = 9600      # <<< IMPORTANT: This must match your sensor's setting
 
-# Gesture mapping
-gesture_map = {
-    1: "Gesture 1 (Fist)",
-    2: "Gesture 2 (Wrist Flexion)",
-    3: "Gesture 3 (Wrist Extension)",
-    4: "Gesture 4 (Radial Deviation)",
-    5: "Gesture 5 (Ulnar Deviation)",
-    6: "Gesture 6 (Grip)",
-    7: "Gesture 7 (Abduction)"
-}
+# Authoritative gesture mapping shared with training and DSP pipeline
+gesture_map = dsp_utils.GESTURE_MAP
 
 # --- 2. Load the "Brain" ---
 print(f"Loading trained model from '{MODEL_FILENAME}'...")
@@ -40,11 +32,7 @@ except FileNotFoundError:
     exit()
 
 # --- 3. Define Feature Names (to prevent warnings) ---
-feature_names_list = []
-feature_types = ['mav', 'rms', 'wl', 'ssi', 'zc', 'wamp']
-for i in range(1, 9):
-    for feat in feature_types:
-        feature_names_list.append(f'ch{i}_{feat}')
+feature_names_list = dsp_utils.FEATURE_COLUMN_NAMES
 
 # --- 4. Connect to the Live Sensor ---
 print(f"Attempting to connect to sensor on {SENSOR_PORT} at {BAUD_RATE} baud...")

@@ -15,8 +15,34 @@ STEP_SAMPLES = int(SAMPLE_RATE_HZ * 0.1)    # 20 samples
 
 EMG_CHANNELS = [f'channel{i}' for i in range(1, 9)]
 FEATURE_NAMES = ['mav', 'rms', 'wl', 'ssi', 'zc', 'wamp']
+FEATURE_COLUMN_NAMES = [f'ch{i}_{feat}' for i in range(1, 9) for feat in FEATURE_NAMES]
 SUBJECT_COLUMN_CANDIDATES = ('subject', 'subject_id', 'participant', 'participant_id', 'label')
 RECORDING_COLUMN_CANDIDATES = ('recording', 'recording_id', 'session', 'session_id')
+
+# Authoritative class mapping from the UCI / Kaggle EMG-data.csv dataset.
+# Class 0 is unmarked transition/background data (filtered out before modeling);
+# classes 1-7 are the target gesture classes.
+UNMARKED_CLASS_ID = 0
+GESTURE_MAP = {
+    1: "Hand at Rest",
+    2: "Hand Clenched (Fist)",
+    3: "Wrist Flexion",
+    4: "Wrist Extension",
+    5: "Radial Deviations",
+    6: "Ulnar Deviations",
+    7: "Extended Palm",
+}
+ALL_CLASS_LABELS = {
+    UNMARKED_CLASS_ID: "Unmarked Data",
+    **GESTURE_MAP,
+}
+
+
+def get_gesture_name(gesture_id, default=None):
+    """Returns the authoritative gesture name for a numeric class ID."""
+    if default is None:
+        default = f"Unknown ({gesture_id})"
+    return ALL_CLASS_LABELS.get(int(gesture_id), default)
 
 
 # --- Functions ---
@@ -156,13 +182,13 @@ def assign_recording_ids(df_raw, group_col=None):
 
 
 def _group_has_valid_window(df_group):
-    """Returns True if df_group has at least one contiguous non-rest segment >= WINDOW_SAMPLES."""
+    """Returns True if df_group has at least one contiguous labeled segment >= WINDOW_SAMPLES."""
     rec_ids = assign_recording_ids(df_group)
     for _, df_rec in df_group.groupby(rec_ids, sort=False):
         if len(df_rec) < WINDOW_SAMPLES:
             continue
         pos = np.arange(len(df_rec))
-        nonzero_pos = pos[df_rec['class'].to_numpy() != 0]
+        nonzero_pos = pos[df_rec['class'].to_numpy() != UNMARKED_CLASS_ID]
         if len(nonzero_pos) < WINDOW_SAMPLES:
             continue
         breaks = np.where(np.diff(nonzero_pos) != 1)[0] + 1
@@ -216,15 +242,15 @@ def _stratified_group_split(df_nonzero, group_series, test_size, random_state):
 def _split_single_recording_segments(df_raw, test_size, random_state):
     """
     Fallback when neither multiple subjects nor multiple recordings exist:
-    splits contiguous non-rest segments before windowing so no sample is shared
+    splits contiguous labeled segments before windowing so no sample is shared
     between train and test.
     """
-    df_nonzero = df_raw[df_raw['class'] != 0]
+    df_nonzero = df_raw[df_raw['class'] != UNMARKED_CLASS_ID]
     if df_nonzero.empty:
-        raise ValueError("No non-rest gesture samples found to split.")
+        raise ValueError("No labeled gesture samples found to split.")
 
     pos = np.arange(len(df_raw))
-    nonzero_mask = df_raw['class'].to_numpy() != 0
+    nonzero_mask = df_raw['class'].to_numpy() != UNMARKED_CLASS_ID
     nonzero_indices = df_raw.index.to_numpy()[nonzero_mask]
     nonzero_pos = pos[nonzero_mask]
     nonzero_classes = df_nonzero['class'].to_numpy()
@@ -299,7 +325,7 @@ def split_raw_data(df_raw, test_size=0.3, random_state=42, group_col=None):
     if col is not None:
         valid_groups = [g for g, grp in df_raw.groupby(col, sort=False) if _group_has_valid_window(grp)]
         df_valid = df_raw[df_raw[col].isin(valid_groups)]
-        df_nonzero = df_valid[df_valid['class'] != 0]
+        df_nonzero = df_valid[df_valid['class'] != UNMARKED_CLASS_ID]
         if df_nonzero[col].nunique() >= 2:
             train_groups, test_groups = _stratified_group_split(
                 df_nonzero, df_nonzero[col], test_size, random_state
@@ -322,7 +348,7 @@ def split_raw_data(df_raw, test_size=0.3, random_state=42, group_col=None):
     df_with_rec['_recording_id'] = recording_ids
     valid_recs = [r for r, grp in df_with_rec.groupby('_recording_id', sort=False) if _group_has_valid_window(grp)]
     df_valid_rec = df_with_rec[df_with_rec['_recording_id'].isin(valid_recs)]
-    df_nonzero_rec = df_valid_rec[df_valid_rec['class'] != 0]
+    df_nonzero_rec = df_valid_rec[df_valid_rec['class'] != UNMARKED_CLASS_ID]
     if df_nonzero_rec['_recording_id'].nunique() >= 2:
         train_recs, test_recs = _stratified_group_split(
             df_nonzero_rec, df_nonzero_rec['_recording_id'], test_size, random_state
@@ -349,11 +375,10 @@ def split_raw_data(df_raw, test_size=0.3, random_state=42, group_col=None):
 
 def process_raw_dataframe(df_raw, group_col=None):
     """
-    Filters, segments into contiguous non-rest blocks per recording,
+    Filters, segments into contiguous labeled blocks per recording,
     windows, and extracts features from a raw EMG DataFrame.
     """
-    column_names = [f'ch{i}_{feat}' for i in range(1, 9) for feat in FEATURE_NAMES]
-    column_names.append('gesture')
+    column_names = list(FEATURE_COLUMN_NAMES) + ['gesture']
 
     if df_raw is None or df_raw.empty:
         return pd.DataFrame(columns=column_names)
@@ -374,11 +399,11 @@ def process_raw_dataframe(df_raw, group_col=None):
         df_rec_filtered[label_column] = df_rec[label_column].to_numpy()
         df_rec_filtered['_rec_pos'] = np.arange(len(df_rec_filtered))
 
-        df_nonzero = df_rec_filtered[df_rec_filtered[label_column] != 0]
+        df_nonzero = df_rec_filtered[df_rec_filtered[label_column] != UNMARKED_CLASS_ID]
         if len(df_nonzero) < WINDOW_SAMPLES:
             continue
 
-        # Split wherever rest (0) rows were removed so windows never span gaps.
+        # Split wherever unmarked (class 0) rows were removed so windows never span gaps.
         rec_pos = df_nonzero['_rec_pos'].to_numpy()
         segment_breaks = np.where(np.diff(rec_pos) != 1)[0] + 1
         segments = np.split(np.arange(len(df_nonzero)), segment_breaks)
