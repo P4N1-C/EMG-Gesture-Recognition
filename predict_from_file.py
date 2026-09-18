@@ -9,72 +9,130 @@ import warnings
 warnings.filterwarnings('ignore')
 
 MODEL_FILENAME = 'gesture_model.pkl'
-print(f"Loading trained model from '{MODEL_FILENAME}'...")
-try:
-    model = joblib.load(MODEL_FILENAME)
-    print("Model loaded successfully.")
-except FileNotFoundError:
-    print(f"Error: Model file '{MODEL_FILENAME}' not found.")
-    print("Please run 'train_model.py' first to create the model.")
-    exit()
-
 RAW_DATA_FILEPATH = 'EMG-data.csv'
-try:
-    print(f"Loading raw data file '{RAW_DATA_FILEPATH}' for simulation...")
-    df_raw = pd.read_csv(RAW_DATA_FILEPATH, low_memory=False)
-    
-    df_raw = df_raw.apply(pd.to_numeric, errors='coerce').dropna()
-    df_raw = df_raw.astype(float)
-    df_raw['class'] = df_raw['class'].astype(int)
-    
-    emg_channels = dsp_utils.EMG_CHANNELS
-    df_raw_gestures = df_raw[emg_channels + ['class']]
-
-    df_raw_gestures = df_raw_gestures[df_raw_gestures['class'] != dsp_utils.UNMARKED_CLASS_ID].copy()
-
-    print(f"Raw data loaded. Using {len(df_raw_gestures)} labeled gesture samples for simulation.")
-    
-except FileNotFoundError:
-    print(f"Error: Raw data file '{RAW_DATA_FILEPATH}' not found.")
-    exit()
 
 feature_names_list = dsp_utils.FEATURE_COLUMN_NAMES
 gesture_map = dsp_utils.GESTURE_MAP
 
-print("\n--- Starting 'Real-Time' Simulation from Raw File ---")
-print("Grabbing a random 0.2s raw chunk, processing, and predicting...")
-print("Press Ctrl+C to stop.")
 
-try:
-    while True:
-        start_index = random.randint(0, len(df_raw_gestures) - dsp_utils.WINDOW_SAMPLES)
-        raw_chunk_df = df_raw_gestures.iloc[start_index : start_index + dsp_utils.WINDOW_SAMPLES]
-        
-        raw_signals = raw_chunk_df[emg_channels].values
-        actual_gesture = raw_chunk_df['class'].iloc[0]
-        
-        processed_features = []
-        for i in range(raw_signals.shape[1]):
-            channel_data = raw_signals[:, i]
-            filtered_channel = dsp_utils.apply_bandpass_filter(channel_data)
-            channel_features = dsp_utils.extract_features_for_window(filtered_channel)
-            processed_features.extend(channel_features)
-        
-        features_df = pd.DataFrame([processed_features], columns=feature_names_list)
-        prediction = model.predict(features_df)[0]
-        
-        print("---------------------------------")
-        print(f"  ACTUAL GESTURE: {gesture_map.get(actual_gesture, 'Unknown')}")
-        print(f" PREDICTED GESTURE: {gesture_map.get(prediction, 'Unknown')}")
-        
-        if actual_gesture == prediction:
-            print("  RESULT: \033[92mCORRECT\033[0m")
-        else:
-            print("  RESULT: \033[91mINCORRECT\033[0m")
-        
-        time.sleep(2)
+def build_simulation_recordings(df_raw):
+    """
+    Splits raw data into continuous recordings and collects valid labeled window
+    start positions that do not cross unmarked gaps or recording boundaries.
+    """
+    if df_raw is None or df_raw.empty:
+        return []
 
-except KeyboardInterrupt:
-    print("\n--- Simulation stopped ---")
-except Exception as e:
-    print(f"\nAn error occurred during simulation: {e}")
+    recording_ids = dsp_utils.assign_recording_ids(df_raw)
+    recordings = []
+
+    for _, df_rec in df_raw.groupby(recording_ids, sort=False):
+        if len(df_rec) < dsp_utils.WINDOW_SAMPLES:
+            continue
+
+        emg = df_rec[dsp_utils.EMG_CHANNELS].to_numpy(dtype=float)
+        labels = df_rec['class'].to_numpy(dtype=int)
+
+        nonzero_pos = np.flatnonzero(labels != dsp_utils.UNMARKED_CLASS_ID)
+        if len(nonzero_pos) < dsp_utils.WINDOW_SAMPLES:
+            continue
+
+        breaks = np.where(np.diff(nonzero_pos) != 1)[0] + 1
+        valid_starts = []
+        for seg in np.split(nonzero_pos, breaks):
+            if len(seg) >= dsp_utils.WINDOW_SAMPLES:
+                max_start = int(seg[-1]) - dsp_utils.WINDOW_SAMPLES + 1
+                valid_starts.extend(range(int(seg[0]), max_start + 1))
+
+        if valid_starts:
+            recordings.append((emg, labels, valid_starts))
+
+    return recordings
+
+
+def extract_streamed_window_features(emg, win_start):
+    """
+    Streams the continuous recording prefix through StreamingBandpassFilter up to
+    win_start + WINDOW_SAMPLES so filter state matches training and live streaming.
+    """
+    stream_filter = dsp_utils.StreamingBandpassFilter(n_channels=emg.shape[1])
+    prefix = emg[:win_start + dsp_utils.WINDOW_SAMPLES]
+    filtered_prefix = stream_filter.filter_chunk(prefix)
+    filtered_window = filtered_prefix[-dsp_utils.WINDOW_SAMPLES:]
+    return dsp_utils.extract_window_features(filtered_window)
+
+
+def run_file_simulation(
+    model_filename=MODEL_FILENAME,
+    raw_data_filepath=RAW_DATA_FILEPATH,
+    max_predictions=None,
+    sleep_seconds=2.0,
+    rng=None,
+):
+    """
+    Runs a causal streaming simulation from a raw EMG CSV file.
+    """
+    print(f"Loading trained model from '{model_filename}'...")
+    try:
+        model = joblib.load(model_filename)
+        print("Model loaded successfully.")
+    except FileNotFoundError:
+        print(f"Error: Model file '{model_filename}' not found.")
+        print("Please run 'train_model.py' first to create the model.")
+        return []
+
+    print(f"Loading raw data file '{raw_data_filepath}' for simulation...")
+    df_raw = dsp_utils.load_raw_data(raw_data_filepath)
+    if df_raw is None:
+        return []
+
+    recordings = build_simulation_recordings(df_raw)
+    if not recordings:
+        print("Error: No valid labeled gesture windows found for simulation.")
+        return []
+
+    total_windows = sum(len(starts) for _, _, starts in recordings)
+    print(f"Raw data loaded. Found {len(recordings)} continuous recordings ({total_windows} valid windows).")
+
+    chooser = rng if rng is not None else random
+    results = []
+
+    print("\n--- Starting 'Real-Time' Simulation from Raw File ---")
+    print("Streaming recording context through causal sosfilt and predicting on 0.2s windows...")
+    print("Press Ctrl+C to stop.")
+
+    try:
+        while max_predictions is None or len(results) < max_predictions:
+            emg, labels, valid_starts = chooser.choice(recordings)
+            win_start = chooser.choice(valid_starts)
+
+            win_labels = labels[win_start : win_start + dsp_utils.WINDOW_SAMPLES]
+            actual_gesture = int(np.bincount(win_labels).argmax())
+
+            processed_features = extract_streamed_window_features(emg, win_start)
+            features_df = pd.DataFrame([processed_features], columns=feature_names_list)
+            prediction = int(model.predict(features_df)[0])
+            results.append((actual_gesture, prediction))
+
+            print("---------------------------------")
+            print(f"  ACTUAL GESTURE: {gesture_map.get(actual_gesture, 'Unknown')}")
+            print(f" PREDICTED GESTURE: {gesture_map.get(prediction, 'Unknown')}")
+
+            if actual_gesture == prediction:
+                print("  RESULT: \033[92mCORRECT\033[0m")
+            else:
+                print("  RESULT: \033[91mINCORRECT\033[0m")
+
+            if sleep_seconds > 0 and (max_predictions is None or len(results) < max_predictions):
+                time.sleep(sleep_seconds)
+
+    except KeyboardInterrupt:
+        print("\n--- Simulation stopped ---")
+    except Exception as e:
+        print(f"\nAn error occurred during simulation: {e}")
+
+    return results
+
+
+if __name__ == "__main__":
+    run_file_simulation()

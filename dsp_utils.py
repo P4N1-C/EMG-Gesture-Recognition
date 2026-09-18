@@ -1,7 +1,9 @@
+from collections import deque
+from functools import lru_cache
 from itertools import combinations
 import numpy as np
 import pandas as pd
-from scipy.signal import butter, filtfilt
+from scipy.signal import butter, sosfilt, sosfilt_zi
 from skimage.util.shape import view_as_windows
 from sklearn.model_selection import StratifiedGroupKFold
 
@@ -47,16 +49,168 @@ def get_gesture_name(gesture_id, default=None):
 
 # --- Functions ---
 
-def apply_bandpass_filter(signal):
+@lru_cache(maxsize=8)
+def _design_bandpass_sos(sample_rate_hz, low_cut_hz, high_cut_hz, filter_order):
+    nyquist = 0.5 * sample_rate_hz
+    low = low_cut_hz / nyquist
+    high = high_cut_hz / nyquist
+    return butter(filter_order, [low, high], btype='band', output='sos')
+
+
+def get_bandpass_sos():
+    """Returns second-order sections (SOS) for the configured Butterworth bandpass filter."""
+    return _design_bandpass_sos(SAMPLE_RATE_HZ, LOW_CUT_HZ, HIGH_CUT_HZ, FILTER_ORDER).copy()
+
+
+def init_filter_state(initial_sample, sos=None):
     """
-    Applies a bandpass filter to a single EMG channel.
+    Computes steady-state initial conditions (zi) for sosfilt scaled by the
+    first sample so baseline DC offsets do not introduce startup transients.
     """
-    nyquist = 0.5 * SAMPLE_RATE_HZ
-    low = LOW_CUT_HZ / nyquist
-    high = HIGH_CUT_HZ / nyquist
-    b, a = butter(FILTER_ORDER, [low, high], btype='band')
-    filtered_signal = filtfilt(b, a, np.asarray(signal, dtype=float))
+    if sos is None:
+        sos = get_bandpass_sos()
+    zi_unit = sosfilt_zi(sos)
+    sample = np.asarray(initial_sample, dtype=float)
+    if sample.ndim == 0:
+        return zi_unit * float(sample)
+    if sample.ndim == 1:
+        return zi_unit[:, :, np.newaxis] * sample[np.newaxis, np.newaxis, :]
+    raise ValueError(f"Expected scalar or 1D initial_sample, got shape {sample.shape}.")
+
+
+def apply_bandpass_filter(signal, zi=None, return_state=False):
+    """
+    Applies a causal Butterworth bandpass filter (sosfilt) to a 1D channel
+    signal or a 2D (n_samples, n_channels) array along axis=0.
+    """
+    arr = np.asarray(signal, dtype=float)
+    if arr.ndim not in (1, 2):
+        raise ValueError(f"Expected 1D or 2D signal array, got shape {arr.shape}.")
+    if arr.shape[0] == 0:
+        empty = arr.copy()
+        return (empty, zi) if return_state else empty
+
+    sos = get_bandpass_sos()
+    if zi is None:
+        zi = init_filter_state(arr[0], sos=sos)
+    filtered_signal, zf = sosfilt(sos, arr, axis=0, zi=zi)
+    if return_state:
+        return filtered_signal, zf
     return filtered_signal
+
+
+def extract_window_features(window_2d):
+    """
+    Calculates all channel features for a 2D filtered window of shape
+    (window_samples, n_channels), returning a flat list ordered by channel.
+    """
+    arr = np.asarray(window_2d, dtype=float)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D window array, got shape {arr.shape}.")
+    features = []
+    for channel_index in range(arr.shape[1]):
+        features.extend(extract_features_for_window(arr[:, channel_index]))
+    return features
+
+
+class StreamingBandpassFilter:
+    """
+    Stateful causal bandpass filter (sosfilt) for continuous multi-channel EMG streaming.
+    Preserving filter state (zi) across samples/chunks prevents window-boundary
+    artifacts and matches offline causal filtering sample-for-sample.
+    """
+
+    def __init__(self, n_channels=len(EMG_CHANNELS)):
+        if n_channels < 1:
+            raise ValueError("n_channels must be >= 1.")
+        self.n_channels = int(n_channels)
+        self.sos = get_bandpass_sos()
+        self.zi = None
+
+    def reset(self):
+        """Resets filter state for a new continuous stream or recording."""
+        self.zi = None
+
+    def filter_sample(self, sample):
+        """Filters a single multi-channel sample of shape (n_channels,) causally."""
+        sample_arr = np.asarray(sample, dtype=float)
+        if sample_arr.shape != (self.n_channels,):
+            raise ValueError(
+                f"Expected sample shape ({self.n_channels},), got {sample_arr.shape}."
+            )
+        return self.filter_chunk(sample_arr[np.newaxis, :])[0]
+
+    def filter_chunk(self, chunk):
+        """Filters a contiguous chunk of shape (n_samples, n_channels) causally."""
+        chunk_arr = np.asarray(chunk, dtype=float)
+        if chunk_arr.ndim != 2 or chunk_arr.shape[1] != self.n_channels:
+            raise ValueError(
+                f"Expected chunk shape (n_samples, {self.n_channels}), got {chunk_arr.shape}."
+            )
+        if chunk_arr.shape[0] == 0:
+            return chunk_arr.copy()
+        if self.zi is None:
+            self.zi = init_filter_state(chunk_arr[0], sos=self.sos)
+        filtered, self.zi = sosfilt(self.sos, chunk_arr, axis=0, zi=self.zi)
+        return filtered
+
+
+class StreamingEMGProcessor:
+    """
+    Causal streaming DSP pipeline: filters incoming EMG samples continuously via
+    StreamingBandpassFilter, maintains a sliding window of filtered samples, and
+    extracts feature vectors every STEP_SAMPLES once WINDOW_SAMPLES are available.
+    """
+
+    def __init__(
+        self,
+        n_channels=len(EMG_CHANNELS),
+        window_samples=WINDOW_SAMPLES,
+        step_samples=STEP_SAMPLES,
+    ):
+        if window_samples < 1 or step_samples < 1:
+            raise ValueError("window_samples and step_samples must be >= 1.")
+        self.n_channels = int(n_channels)
+        self.window_samples = int(window_samples)
+        self.step_samples = int(step_samples)
+        self.filter = StreamingBandpassFilter(n_channels=self.n_channels)
+        self._buffer = deque(maxlen=self.window_samples)
+        self._samples_until_emit = self.window_samples
+
+    def reset(self):
+        """Resets filter state and buffered window samples."""
+        self.filter.reset()
+        self._buffer.clear()
+        self._samples_until_emit = self.window_samples
+
+    def _push_filtered_row(self, filtered_row):
+        self._buffer.append(filtered_row)
+        self._samples_until_emit -= 1
+        if self._samples_until_emit == 0:
+            self._samples_until_emit = self.step_samples
+            return extract_window_features(np.asarray(self._buffer, dtype=float))
+        return None
+
+    def process_sample(self, sample):
+        """
+        Processes one raw sample of shape (n_channels,) and returns a feature list
+        when a window completes, or None otherwise.
+        """
+        filtered = self.filter.filter_sample(sample)
+        return self._push_filtered_row(filtered)
+
+    def process_chunk(self, chunk):
+        """
+        Processes a 2D chunk of raw samples of shape (n_samples, n_channels) and
+        returns a list of feature vectors for all windows completed within it.
+        """
+        filtered_chunk = self.filter.filter_chunk(chunk)
+        features_list = []
+        for row in filtered_chunk:
+            features = self._push_filtered_row(row)
+            if features is not None:
+                features_list.append(features)
+        return features_list
 
 
 def extract_features_for_window(window_data):
@@ -391,11 +545,8 @@ def process_raw_dataframe(df_raw, group_col=None):
         if len(df_rec) < WINDOW_SAMPLES:
             continue
 
-        filtered_channels = {
-            col: apply_bandpass_filter(df_rec[col].to_numpy())
-            for col in EMG_CHANNELS
-        }
-        df_rec_filtered = pd.DataFrame(filtered_channels, index=df_rec.index)
+        filtered_emg = apply_bandpass_filter(df_rec[EMG_CHANNELS].to_numpy(dtype=float))
+        df_rec_filtered = pd.DataFrame(filtered_emg, columns=EMG_CHANNELS, index=df_rec.index)
         df_rec_filtered[label_column] = df_rec[label_column].to_numpy()
         df_rec_filtered['_rec_pos'] = np.arange(len(df_rec_filtered))
 
@@ -434,12 +585,7 @@ def process_raw_dataframe(df_raw, group_col=None):
             )
 
             for i in range(windowed_emg.shape[0]):
-                window = windowed_emg[i]
-                features_for_this_window = []
-                for channel_index in range(window.shape[1]):
-                    features_for_this_window.extend(
-                        extract_features_for_window(window[:, channel_index])
-                    )
+                features_for_this_window = extract_window_features(windowed_emg[i])
                 features_for_this_window.append(int(windowed_labels[i]))
                 processed_features_list.append(features_for_this_window)
 
