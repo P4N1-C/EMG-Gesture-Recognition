@@ -36,8 +36,10 @@ def run_live_prediction(
     connect_delay_sec=2.0,
 ):
     """
-    Connects to a live serial EMG sensor and performs causal streaming filtering
-    (sosfilt with persistent state across samples/windows) before prediction.
+    Hardware-ready streaming inference prototype: connects to a serial EMG
+    stream and performs causal streaming filtering (sosfilt with persistent
+    state across samples/windows) before prediction. Provided for physical
+    sensor integration; not validated against physical EMG hardware.
     """
     print(f"Loading trained model from '{model_filename}'...")
     try:

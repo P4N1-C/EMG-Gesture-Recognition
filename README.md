@@ -1,15 +1,15 @@
 # 🦾 Smart EMG Gesture Recognition System
 
-A comprehensive machine learning and digital signal processing pipeline that classifies human hand gestures in real-time using multi-channel surface Electromyography (sEMG) signals.
+A machine learning and digital signal processing real-time prediction prototype and hardware-ready inference pipeline for classifying human hand gestures using 8-channel surface Electromyography (sEMG) signals.
 
 ## 🚦 Features
 
 ### Core Functionality
 
-- **Real-time Gesture Detection**: Classifies 7 distinct hand movements using 8-channel sEMG sensor data.
-- **Advanced Signal Processing**: Applies dynamic Butterworth bandpass filtering to remove baseline wander and hardware noise.
-- **Live Simulation Engine**: Real-time virtual testing environment using historical data streams.
-- **Hardware Integration**: Serial communication protocol ready for physical EMG sensor deployment.
+- **Gesture Classification Prototype**: Classifies 7 distinct hand movements using 8-channel sEMG data via offline file replay and a hardware-ready serial inference pipeline.
+- **Advanced Signal Processing**: Applies causal 4th-order Butterworth bandpass filtering (`sosfilt`) to remove baseline wander and high-frequency noise consistently across training and streaming inference.
+- **Historical File Demo**: Samples labeled 0.2-second windows from historical recordings (with a 2-second pause between outputs) to demonstrate the inference pipeline without hardware.
+- **Hardware-Ready Serial Interface**: Includes a `pyserial` streaming script (`predict_live.py`) structured for physical EMG sensor integration (not validated on physical sensor hardware).
 - **Automated Visualization**: Generates high-resolution signal comparison plots (Raw vs. Filtered vs. Effort Envelope).
 
 ### Technical Highlights
@@ -35,7 +35,7 @@ A comprehensive machine learning and digital signal processing pipeline that cla
 
 - **8-Channel sEMG Sensor Board** - Muscle signal acquisition
 - **Microcontroller (Arduino/ESP32)** - Serial data transmission
-- **USB Serial Connection** - Real-time telemetry
+- **USB Serial Connection** - Serial telemetry interface (prototype; not hardware-validated)
 
 ## 📁 Project Structure
 
@@ -43,8 +43,8 @@ A comprehensive machine learning and digital signal processing pipeline that cla
 emg-gesture-recognition/
 ├── train_model.py             # Main model training and evaluation script
 ├── dsp_utils.py               # Core Digital Signal Processing library
-├── predict_from_file.py       # Real-time simulation and testing environment
-├── predict_live.py            # Physical hardware deployment script
+├── predict_from_file.py       # Historical file prediction prototype script
+├── predict_live.py            # Hardware-ready serial inference prototype script
 ├── generate_visualization.py  # Signal graphing and analytics generator
 ├── requirements.txt           # Dependency management
 └── assets/                    # Generated plots and confusion matrices (generated at runtime)
@@ -73,7 +73,7 @@ python train_model.py
 # 2. Visualize the DSP pipeline and signal envelopes
 python generate_visualization.py
 
-# 3. Run the real-time prediction simulation
+# 3. Run the historical file prediction prototype
 python predict_from_file.py
 ```
 
@@ -99,10 +99,10 @@ python predict_from_file.py
 - **Step Size**: 0.1 seconds (20 samples) for sliding window overlap.
 - **Quantization Handling**: Smooth effort envelopes to mitigate low-resolution Analog-to-Digital Converter (ADC) stair-stepping.
 
-### 2. Live Hardware Communication
+### 2. Hardware-Ready Serial Inference (`predict_live.py`)
 
-- Serial buffer management using `pyserial`.
-- Dynamic deque buffering ensuring the model always receives exactly 40 temporal samples before triggering a prediction.
+- Hardware-ready serial ingestion prototype using `pyserial` (provided for integration; not tested with a physical EMG sensor).
+- Causal streaming `sosfilt` filtering with persistent filter state and a sliding `deque` buffer ensuring the model receives 40 filtered temporal samples per prediction step.
 
 ## ⚙️ Configuration
 
