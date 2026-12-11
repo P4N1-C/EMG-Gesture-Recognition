@@ -1,6 +1,5 @@
 import joblib
 import dsp_utils  # Your DSP library (filter, extract features)
-import numpy as np
 import pandas as pd
 import time
 import warnings
@@ -8,7 +7,10 @@ import warnings
 # --- HARDWARE-SPECIFIC LIBRARY ---
 # You would need to install this to run on a real sensor
 # e.g., pip install pyserial
-import serial 
+try:
+    import serial
+except ImportError:
+    serial = None
 
 # Suppress scikit-learn warnings
 warnings.filterwarnings('ignore', category=UserWarning)
@@ -21,97 +23,103 @@ BAUD_RATE = 9600      # <<< IMPORTANT: This must match your sensor's setting
 # Authoritative gesture mapping shared with training and DSP pipeline
 gesture_map = dsp_utils.GESTURE_MAP
 
-# --- 2. Load the "Brain" ---
-print(f"Loading trained model from '{MODEL_FILENAME}'...")
-try:
-    model = joblib.load(MODEL_FILENAME)
-    print("Model loaded successfully.")
-except FileNotFoundError:
-    print(f"Error: Model file '{MODEL_FILENAME}' not found.")
-    print("Please run 'train_model.py' first to create the model.")
-    exit()
-
-# --- 3. Define Feature Names (to prevent warnings) ---
+# --- 2. Define Feature Names (to prevent warnings) ---
 feature_names_list = dsp_utils.FEATURE_COLUMN_NAMES
 
-# --- 4. Connect to the Live Sensor ---
-print(f"Attempting to connect to sensor on {SENSOR_PORT} at {BAUD_RATE} baud...")
-try:
-    # This line creates the live connection to the hardware
-    sensor_serial = serial.Serial(SENSOR_PORT, BAUD_RATE, timeout=1)
-    time.sleep(2) # Wait for connection to establish
-    print("Sensor connected successfully. Starting live predictions...")
-    print("Press Ctrl+C to stop.")
 
-except serial.SerialException as e:
-    print(f"\n--- SENSOR CONNECTION FAILED ---")
-    print(f"Error: {e}")
-    print(f"Could not open port '{SENSOR_PORT}'.")
-    print("Please check the following:")
-    print("  1. Is the sensor plugged in?")
-    print("  2. Is 'SENSOR_PORT' set to the correct port (e.g., 'COM3', 'COM4', etc.)?")
-    print("  3. Are you using the correct 'BAUD_RATE'?")
-    exit() # Stop the script
+def run_live_prediction(
+    model_filename=MODEL_FILENAME,
+    sensor_port=SENSOR_PORT,
+    baud_rate=BAUD_RATE,
+    serial_factory=None,
+    max_predictions=None,
+    connect_delay_sec=2.0,
+):
+    """
+    Connects to a live serial EMG sensor and performs causal streaming filtering
+    (sosfilt with persistent state across samples/windows) before prediction.
+    """
+    print(f"Loading trained model from '{model_filename}'...")
+    try:
+        model = joblib.load(model_filename)
+        print("Model loaded successfully.")
+    except FileNotFoundError:
+        print(f"Error: Model file '{model_filename}' not found.")
+        print("Please run 'train_model.py' first to create the model.")
+        return
 
-# --- 5. The Real-Time Loop ---
-raw_data_buffer = []
+    if serial_factory is None:
+        if serial is None:
+            print("Error: 'pyserial' is not installed. Run 'pip install pyserial' to use live hardware.")
+            return
+        serial_factory = serial.Serial
+        serial_exc = serial.SerialException
+    else:
+        serial_exc = getattr(serial, 'SerialException', OSError) if serial is not None else OSError
 
-try:
-    while True:
-        # --- a. READ FROM SENSOR ---
-        # This part is hardware-specific. It reads one line of data.
-        line = sensor_serial.readline().decode('utf-8').strip()
-        
-        # Only proceed if we got a valid line of data
-        if line:
+    print(f"Attempting to connect to sensor on {sensor_port} at {baud_rate} baud...")
+    sensor_serial = None
+    try:
+        sensor_serial = serial_factory(sensor_port, baud_rate, timeout=1)
+        if connect_delay_sec > 0:
+            time.sleep(connect_delay_sec)
+        print("Sensor connected successfully. Starting live predictions...")
+        print("Press Ctrl+C to stop.")
+    except serial_exc as e:
+        print("\n--- SENSOR CONNECTION FAILED ---")
+        print(f"Error: {e}")
+        print(f"Could not open port '{sensor_port}'.")
+        print("Please check the following:")
+        print("  1. Is the sensor plugged in?")
+        print("  2. Is 'SENSOR_PORT' set to the correct port (e.g., 'COM3', 'COM4', etc.)?")
+        print("  3. Are you using the correct 'BAUD_RATE'?")
+        return
+
+    stream_processor = dsp_utils.StreamingEMGProcessor()
+    predictions_emitted = []
+
+    try:
+        while max_predictions is None or len(predictions_emitted) < max_predictions:
+            raw_line = sensor_serial.readline()
+            if not raw_line:
+                if max_predictions is not None:
+                    break
+                continue
+
+            line = raw_line.decode('utf-8').strip() if isinstance(raw_line, (bytes, bytearray)) else str(raw_line).strip()
+            if not line:
+                continue
+
             try:
-                # Assuming sensor sends 8 values, comma-separated
-                # e.g., "0.1,0.2,0.1,0.5,0.2,0.1,0.3,0.4"
                 raw_8_channels = [float(val) for val in line.split(',')]
-                
-                # Check if we got exactly 8 channels
-                if len(raw_8_channels) == 8:
-                    raw_data_buffer.append(raw_8_channels)
-                else:
-                    print(f"Warning: Received bad data (expected 8 channels, got {len(raw_8_channels)})")
-                    
+                if len(raw_8_channels) != len(dsp_utils.EMG_CHANNELS):
+                    print(
+                        f"Warning: Received bad data (expected {len(dsp_utils.EMG_CHANNELS)} channels, "
+                        f"got {len(raw_8_channels)})"
+                    )
+                    continue
             except ValueError:
-                # This happens if the line is not "0.1,0.2,..."
                 print(f"Warning: Could not parse data line: '{line}'")
-                continue # Skip this loop and try to read again
+                continue
 
-        # --- b. CHECK IF THE BUFFER IS FULL ---
-        # Do we have a full 0.2s (40 samples) window?
-        if len(raw_data_buffer) == dsp_utils.WINDOW_SAMPLES:
-            
-            # --- c. PROCESS THE CHUNK (DSP) ---
-            window_to_process = np.array(raw_data_buffer)
-            
-            processed_features = []
-            for i in range(window_to_process.shape[1]): # Loop 8 channels
-                channel_data = window_to_process[:, i]
-                filtered_channel = dsp_utils.apply_bandpass_filter(channel_data)
-                channel_features = dsp_utils.extract_features_for_window(filtered_channel)
-                processed_features.extend(channel_features)
-            
-            # --- d. PREDICT THE GESTURE (ML) ---
-            features_df = pd.DataFrame([processed_features], columns=feature_names_list)
-            prediction = model.predict(features_df)[0]
-            
-            # \r moves the cursor to the start of the line
-            # end="" prevents a new line
-            print(f" PREDICTED GESTURE: {gesture_map.get(prediction, 'Unknown'):<30}", end="\r")
-            
-            # --- e. SLIDE THE WINDOW ---
-            # Remove the oldest 20 samples to make room for 20 new ones
-            raw_data_buffer = raw_data_buffer[dsp_utils.STEP_SAMPLES:]
+            processed_features = stream_processor.process_sample(raw_8_channels)
+            if processed_features is not None:
+                features_df = pd.DataFrame([processed_features], columns=feature_names_list)
+                prediction = model.predict(features_df)[0]
+                predictions_emitted.append(int(prediction))
+                print(f" PREDICTED GESTURE: {gesture_map.get(prediction, 'Unknown'):<30}", end="\r")
 
-except KeyboardInterrupt:
-    print("\n--- Stopping live prediction ---")
-except Exception as e:
-    print(f"\nAn error occurred during the loop: {e}")
-finally:
-    # --- 6. Always close the connection ---
-    if 'sensor_serial' in locals() and sensor_serial.is_open:
-        sensor_serial.close()
-        print("Sensor connection closed.")
+    except KeyboardInterrupt:
+        print("\n--- Stopping live prediction ---")
+    except Exception as e:
+        print(f"\nAn error occurred during the loop: {e}")
+    finally:
+        if sensor_serial is not None and getattr(sensor_serial, 'is_open', False):
+            sensor_serial.close()
+            print("Sensor connection closed.")
+
+    return predictions_emitted
+
+
+if __name__ == "__main__":
+    run_live_prediction()
