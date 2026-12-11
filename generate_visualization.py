@@ -18,16 +18,8 @@ CHANNEL_TO_PLOT = 'channel4' # We'll use the same channel
 PLOT_DURATION_SEC = 2.0 # Changed from 2.0 to zoom in on the wave
 PLOT_WINDOW_SAMPLES = int(dsp_utils.SAMPLE_RATE_HZ * PLOT_DURATION_SEC) # 1500 samples
 
-# Gesture map
-gesture_map = {
-    1: "Hand at Rest",
-    2: "Hand Clenched (Fist)",
-    3: "Wrist Flexion",
-    4: "Wrist Extension",
-    5: "Radial Deviations",
-    6: "Ulnar Deviations",
-    7: "Extended Palm"
-}
+# Authoritative gesture map shared across the project
+gesture_map = dsp_utils.GESTURE_MAP
 
 # ===================================================================
 # PART 1: EXTRACT 7.5-SECOND SAMPLES FROM RAW DATA
@@ -48,9 +40,9 @@ df_raw = df_raw.reset_index(drop=True) # Reset index after dropna
 
 print(f"Finding one {PLOT_DURATION_SEC}-second ({PLOT_WINDOW_SAMPLES}-sample) window for each gesture...")
 all_gesture_samples = []
-emg_channels = [f'channel{i}' for i in range(1, 9)]
+emg_channels = dsp_utils.EMG_CHANNELS
 
-for gesture_id in range(1, 8): # For gestures 1 through 7
+for gesture_id in sorted(gesture_map):  # For gestures 1 through 7
     print(f"Searching for Gesture {gesture_id}...")
     
     # Find the first row where this gesture appears
@@ -105,7 +97,7 @@ for gesture_id in gesture_ids:
     print(f"  Processing Gesture {gesture_id}...")
     
     sample_to_plot_df = df_new_samples[df_new_samples['class'] == gesture_id]
-    gesture_name = gesture_map.get(gesture_id, f"Gesture {gesture_id}")
+    gesture_name = dsp_utils.get_gesture_name(gesture_id, f"Gesture {gesture_id}")
 
     # --- Create all 3 Signal Versions ---
     raw_signal = sample_to_plot_df[CHANNEL_TO_PLOT].values

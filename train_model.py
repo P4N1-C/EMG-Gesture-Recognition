@@ -58,19 +58,10 @@ def run_training_and_analysis(raw_data_path, processed_data_path, model_path):
     X_test = df_test.drop('gesture', axis=1)
     y_test = df_test['gesture']
 
-    # --- *** UPDATED GESTURE NAMES *** ---
-    # Create the map of class numbers to real names
-    gesture_map = {
-        1: "Hand at Rest",
-        2: "Hand Clenched (Fist)",
-        3: "Wrist Flexion",
-        4: "Wrist Extension",
-        5: "Radial Deviations",
-        6: "Ulnar Deviations",
-        7: "Extended Palm"
-    }
     present_classes = sorted(set(y_train.unique()) | set(y_test.unique()))
-    gesture_names = [gesture_map.get(i, f"Gesture {i}") for i in present_classes]
+    gesture_names = [
+        dsp_utils.get_gesture_name(i, f"Gesture {i}") for i in present_classes
+    ]
 
     print(f"Original training set shape: {X_train.shape}")
     print(f"Held-out test set shape: {X_test.shape}")
