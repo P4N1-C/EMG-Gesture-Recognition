@@ -70,7 +70,9 @@ def run_file_simulation(
     rng=None,
 ):
     """
-    Runs a causal streaming simulation from a raw EMG CSV file.
+    Runs a prediction prototype demo by randomly sampling labeled windows from
+    a historical raw EMG CSV file (filtering each recording prefix causally and
+    pausing between outputs for display).
     """
     print(f"Loading trained model from '{model_filename}'...")
     try:
@@ -97,7 +99,7 @@ def run_file_simulation(
     chooser = rng if rng is not None else random
     results = []
 
-    print("\n--- Starting 'Real-Time' Simulation from Raw File ---")
+    print("\n--- Starting Historical File Prediction Prototype ---")
     print("Streaming recording context through causal sosfilt and predicting on 0.2s windows...")
     print("Press Ctrl+C to stop.")
 
